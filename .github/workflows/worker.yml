@@ -1,0 +1,204 @@
+name: RabbitMQ Worker
+
+on:
+  workflow_dispatch:  # Only manual trigger (when account is created or self-triggered)
+
+# Prevent multiple concurrent runs - only one worker should run at a time
+# If a new run is triggered (manual or scheduled), cancel any in-progress runs
+concurrency:
+  group: worker-${${{ github.repository }}}
+  cancel-in-progress: true  # Cancel in-progress runs when a new one starts
+
+jobs:
+  worker:
+    name: RabbitMQ Worker Container
+    runs-on: ubuntu-latest
+    timeout-minutes: 180  # 3 hours - matches worker lifetime
+    
+    steps:
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: deshinevn
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+      - name: Check if worker Docker image exists
+        run: |
+          IMAGE_NAME="deshinevn/rabbitmq-worker"
+          IMAGE_TAG="latest"
+          FULL_IMAGE_NAME="$IMAGE_NAME:$IMAGE_TAG"
+          
+          echo "🔍 Checking if worker Docker image exists: $FULL_IMAGE_NAME"
+          
+          # Try to pull the image
+          if docker pull $FULL_IMAGE_NAME; then
+            echo "✅ Worker Docker image found and pulled successfully"
+          else
+            echo "❌ Worker Docker image not found in registry: $FULL_IMAGE_NAME"
+            echo "   The image must be built first using the 'Build Image' button"
+            echo "   Exiting workflow..."
+            exit 1
+          fi
+          
+          # Verify image exists locally
+          if docker image inspect $FULL_IMAGE_NAME > /dev/null 2>&1; then
+            echo "✅ Worker Docker image verified locally"
+          else
+            echo "❌ Worker Docker image not found locally after pull"
+            echo "   Exiting workflow..."
+            exit 1
+          fi
+
+      - name: Run worker container (listening to RabbitMQ)
+        env:
+          RABBITMQ_URL: ${{ secrets.RABBITMQ_URL || 'amqp://guest:guest@109.123.252.38:5672' }}
+          RABBITMQ_QUEUE: ${{ secrets.RABBITMQ_QUEUE || 'workflow_commands' }}
+          RABBITMQ_EXCHANGE: ${{ secrets.RABBITMQ_EXCHANGE || 'workflow_exchange' }}
+          WORKER_TIMEOUT_MS: ${{ secrets.WORKER_TIMEOUT_MS || '10800000' }}
+          WORKER_NAME: ${{ secrets.WORKER_NAME || 'default-worker' }}
+          BACKEND_URL: ${{ secrets.BACKEND_URL || 'http://109.123.252.38:3001' }}
+          MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT || '109.123.252.38:9000' }}
+          MINIO_ACCESS_KEY_ID: ${{ secrets.MINIO_ACCESS_KEY_ID || 'minioadmin' }}
+          MINIO_SECRET_ACCESS_KEY: ${{ secrets.MINIO_SECRET_ACCESS_KEY || 'minioadmin123' }}
+          MINIO_USE_SSL: ${{ secrets.MINIO_USE_SSL || 'false' }}
+          MINIO_BUCKET_NAME: ${{ secrets.MINIO_BUCKET_NAME || 'scan-results' }}
+        run: |
+          IMAGE_NAME="deshinevn/rabbitmq-worker"
+          IMAGE_TAG="latest"
+          FULL_IMAGE_NAME="$IMAGE_NAME:$IMAGE_TAG"
+          
+          # Verify image exists before trying to run
+          if ! docker image inspect $FULL_IMAGE_NAME > /dev/null 2>&1; then
+            echo "❌ ERROR: Worker Docker image not found: $FULL_IMAGE_NAME"
+            echo "   The image must be built first using the 'Build Image' button"
+            echo "   Exiting workflow..."
+            exit 1
+          fi
+          
+          echo "🔍 Environment variables:"
+          echo "   RABBITMQ_QUEUE: $RABBITMQ_QUEUE"
+          echo "   RABBITMQ_EXCHANGE: $RABBITMQ_EXCHANGE"
+          echo "   WORKER_TIMEOUT_MS: $WORKER_TIMEOUT_MS"
+          echo "   MINIO_BUCKET_NAME: $MINIO_BUCKET_NAME"
+          
+          # Validate RABBITMQ_URL (don't log the actual URL)
+          if [ -z "$RABBITMQ_URL" ]; then
+            echo "❌ ERROR: RABBITMQ_URL is empty!"
+            exit 1
+          fi
+          
+          if [[ ! "$RABBITMQ_URL" =~ ^amqp[s]?:// ]]; then
+            echo "❌ ERROR: RABBITMQ_URL must start with amqp:// or amqps://"
+            exit 1
+          fi
+          
+          # Validate BACKEND_URL (don't log the actual URL)
+          if [ -z "$BACKEND_URL" ]; then
+            echo "⚠️  WARNING: BACKEND_URL is empty, worker may not be able to report results"
+          else
+            echo "   ✅ BACKEND_URL is set"
+          fi
+          
+          # Validate MINIO_ENDPOINT (don't log the actual endpoint)
+          if [ -z "$MINIO_ENDPOINT" ]; then
+            echo "⚠️  WARNING: MINIO_ENDPOINT is empty"
+          else
+            echo "   ✅ MINIO_ENDPOINT is set"
+          fi
+          
+          echo "   ✅ RABBITMQ_URL is valid"
+          
+          # Stop existing container gracefully (wait up to 5 minutes for commands to finish)
+          if docker ps | grep -q rabbitmq-worker; then
+            echo "🛑 Stopping existing worker container gracefully..."
+            docker stop --time=300 rabbitmq-worker || true
+          fi
+          docker rm rabbitmq-worker || true
+
+          echo "🚀 Starting worker container from: $FULL_IMAGE_NAME"
+
+          docker run -d \
+            --name rabbitmq-worker \
+            --network host \
+            --restart unless-stopped \
+            -e RABBITMQ_URL="$RABBITMQ_URL" \
+            -e RABBITMQ_QUEUE="$RABBITMQ_QUEUE" \
+            -e RABBITMQ_EXCHANGE="$RABBITMQ_EXCHANGE" \
+            -e WORKER_TIMEOUT_MS="$WORKER_TIMEOUT_MS" \
+            -e WORKER_NAME="$WORKER_NAME" \
+            -e BACKEND_URL="$BACKEND_URL" \
+            -e MINIO_ENDPOINT="$MINIO_ENDPOINT" \
+            -e MINIO_ACCESS_KEY_ID="$MINIO_ACCESS_KEY_ID" \
+            -e MINIO_SECRET_ACCESS_KEY="$MINIO_SECRET_ACCESS_KEY" \
+            -e MINIO_USE_SSL="$MINIO_USE_SSL" \
+            -e MINIO_BUCKET_NAME="$MINIO_BUCKET_NAME" \
+            -e NODE_ENV=production \
+            $FULL_IMAGE_NAME
+
+      - name: Wait for worker to start
+        run: |
+          echo "Waiting for worker to connect to VPS RabbitMQ..."
+          sleep 10
+          docker logs rabbitmq-worker || true
+
+      - name: Keep container running
+        run: |
+          echo "Worker container is running and listening for jobs from VPS RabbitMQ..."
+          echo "Container will run for 3 hours, then gracefully shutdown and restart"
+          
+          # Keep the GitHub Action alive by tailing logs
+          # Use timeout slightly less than GitHub Actions timeout (3 hours = 10800 seconds)
+          # Set to 10700 seconds (2h 58m) to allow cleanup time
+          timeout 10700 docker logs -f rabbitmq-worker || true
+          
+          echo "Worker container stopped or timeout reached"
+          
+          # Check if container is still running
+          if docker ps | grep -q rabbitmq-worker; then
+            echo "Container is still running, but GitHub Actions timeout reached"
+            echo "Worker should have gracefully shutdown - checking logs..."
+            docker logs --tail 50 rabbitmq-worker || true
+          else
+            echo "Container has stopped gracefully"
+          fi
+
+      - name: Cleanup
+        if: always()
+        run: |
+          # Stop container gracefully (wait up to 5 minutes for commands to finish)
+          if docker ps | grep -q rabbitmq-worker; then
+            docker stop --time=300 rabbitmq-worker || true
+          fi
+          docker rm rabbitmq-worker || true
+
+      - name: Trigger new workflow run
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            // Get the current workflow run to find the workflow ID
+            const currentRun = await github.rest.actions.getWorkflowRun({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId
+            });
+            
+            const workflowId = currentRun.data.workflow_id;
+            
+            console.log('🔄 Triggering new workflow run...');
+            
+            try {
+              await github.rest.actions.createWorkflowDispatch({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: workflowId,
+                ref: 'main'
+              });
+              
+              console.log('✅ Successfully triggered new workflow run');
+              console.log('   The new worker will start automatically');
+            } catch (error) {
+              console.log('❌ Failed to trigger new workflow run: ' + error.message);
+              console.log('   Please manually trigger the workflow or wait for the next account creation');
+            }
